@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SeqToolkit — DNA/RNA Sequence Toolkit</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; color: #1a1a1a; line-height: 1.5; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  .sub { color: #666; margin: 0 0 20px; }
+  label { font-weight: 600; display: block; margin: 16px 0 6px; }
+  textarea, input[type="text"] { width: 100%; padding: 10px; font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 0.9rem; border: 1px solid #ccc; border-radius: 6px; }
+  textarea { min-height: 110px; resize: vertical; }
+  button { padding: 8px 16px; margin: 10px 8px 0 0; font-size: 0.95rem; border: 1px solid #999;
+    border-radius: 6px; background: #fff; cursor: pointer; }
+  button.primary { background: #1a1a1a; color: #fff; border-color: #1a1a1a; }
+  button:hover { opacity: 0.85; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin: 16px 0; }
+  .stat { border: 1px solid #ddd; border-radius: 6px; padding: 10px; }
+  .stat .k { font-size: 0.8rem; color: #666; }
+  .stat .v { font-size: 1.25rem; font-weight: 700; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  pre { background: #f6f6f6; border: 1px solid #e3e3e3; border-radius: 6px; padding: 12px;
+    white-space: pre-wrap; word-break: break-all; font-size: 0.9rem; }
+  .warn { color: #9a6700; background: #fff8e6; border: 1px solid #f0d48a; border-radius: 6px; padding: 10px; margin-top: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row input { flex: 1; }
+  .hidden { display: none; }
+  footer { margin-top: 32px; color: #888; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<h1>SeqToolkit</h1>
+<p class="sub">A tiny offline DNA/RNA sequence toolkit. Paste a sequence, get composition, reverse complement, transcription, translation and motif search. No server, no upload — everything runs in your browser.</p>
+
+<label for="seq">Sequence (plain or FASTA)</label>
+<textarea id="seq" placeholder="e.g. ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG"></textarea>
+<div>
+  <button class="primary" id="analyze">Analyze</button>
+  <button id="sample">Load sample</button>
+  <button id="clear">Clear</button>
+</div>
+
+<div id="warnings"></div>
+
+<div id="results" class="hidden">
+  <label>Composition</label>
+  <div class="stats" id="stats"></div>
+
+  <label>Reverse complement</label>
+  <pre id="revcomp"></pre>
+
+  <label>Transcription (DNA → RNA)</label>
+  <pre id="rna"></pre>
+
+  <label>Translation (frame 1, standard code, * = stop)</label>
+  <pre id="protein"></pre>
+
+  <label>Motif search</label>
+  <div class="row">
+    <input type="text" id="motif" placeholder="e.g. ATG">
+    <button id="find">Find</button>
+  </div>
+  <div id="motifOut" style="margin-top:8px;"></div>
+</div>
+
+<footer>SeqToolkit · MIT License · Built during MLH Global Hack Week: Open Source Week, Dec 2026.</footer>
+
+<script>
+"use strict";
+
+// ---- Pure functions (no DOM) — also testable in Node ----
+const CODON_TABLE = {
+  TTT: "F", TTC: "F", TTA: "L", TTG: "L",
+  CTT: "L", CTC: "L", CTA: "L", CTG: "L",
+  ATT: "I", ATC: "I", ATA: "I", ATG: "M",
+  GTT: "V", GTC: "V", GTA: "V", GTG: "V",
+  TCT: "S", TCC: "S", TCA: "S", TCG: "S",
+  CCT: "P", CCC: "P", CCA: "P", CCG: "P",
+  ACT: "T", ACC: "T", ACA: "T", ACG: "T",
+  GCT: "A", GCC: "A", GCA: "A", GCG: "A",
+  TAT: "Y", TAC: "Y", TAA: "*", TAG: "*",
+  CAT: "H", CAC: "H", CAA: "Q", CAG: "Q",
+  AAT: "N", AAC: "N", AAA: "K", AAG: "K",
+  GAT: "D", GAC: "D", GAA: "E", GAG: "E",
+  TGT: "C", TGC: "C", TGA: "*", TGG: "W",
+  CGT: "R", CGC: "R", CGA: "R", CGG: "R",
+  AGT: "S", AGC: "S", AGA: "R", AGG: "R",
+  GGT: "G", GGC: "G", GGA: "G", GGG: "G"
+};
+const COMPLEMENT = { A: "T", T: "A", U: "A", G: "C", C: "G", N: "N" };
+
+function cleanSequence(raw) {
+  const lines = raw.split(/\r?\n/).filter((l) => !l.trim().startsWith(">"));
+  const seq = lines.join("").replace(/\s+/g, "").toUpperCase().replace(/U/g, "T");
+  const invalid = [...new Set(seq.split("").filter((c) => !"ATGCN".includes(c)))];
+  return { seq, invalid };
+}
+function baseCounts(seq) {
+  const counts = { A: 0, T: 0, G: 0, C: 0, N: 0 };
+  for (const c of seq) if (counts[c] !== undefined) counts[c]++;
+  return counts;
+}
+function gcContent(seq) {
+  if (!seq.length) return 0;
+  const gc = (seq.match(/[GC]/g) || []).length;
+  return (gc / seq.length) * 100;
+}
+function reverseComplement(seq) {
+  return seq.split("").reverse().map((c) => COMPLEMENT[c] || "N").join("");
+}
+function transcribe(seq) {
+  return seq.replace(/T/g, "U");
+}
+function translate(seq) {
+  let protein = "";
+  for (let i = 0; i + 3 <= seq.length; i += 3) {
+    protein += CODON_TABLE[seq.slice(i, i + 3)] || "X";
+  }
+  return protein;
+}
+function findMotif(seq, motif) {
+  const positions = [];
+  if (!motif) return positions;
+  const m = motif.toUpperCase().replace(/U/g, "T");
+  let idx = seq.indexOf(m);
+  while (idx !== -1) {
+    positions.push(idx + 1); // 1-based
+    idx = seq.indexOf(m, idx + 1); // overlapping matches allowed
+  }
+  return positions;
+}
+if (typeof module !== "undefined") {
+  module.exports = { cleanSequence, baseCounts, gcContent, reverseComplement, transcribe, translate, findMotif };
+}
+
+// ---- DOM wiring (browser only) ----
+if (typeof document !== "undefined") {
+  const $ = (id) => document.getElementById(id);
+  let currentSeq = "";
+
+  $("analyze").addEventListener("click", () => {
+    const { seq, invalid } = cleanSequence($("seq").value);
+    const warnBox = $("warnings");
+    warnBox.innerHTML = "";
+    if (!seq) {
+      warnBox.innerHTML = '<div class="warn">Paste a DNA/RNA sequence first.</div>';
+      $("results").classList.add("hidden");
+      return;
+    }
+    if (invalid.length) {
+      warnBox.innerHTML = '<div class="warn">Ignored invalid character(s): ' +
+        invalid.map((c) => '"' + c + '"').join(", ") + ". Only A/T/G/C/N (and U) are used.</div>";
+    }
+    currentSeq = seq;
+    const counts = baseCounts(seq);
+    const gc = gcContent(seq);
+    $("stats").innerHTML = [
+      ["Length", seq.length + " bp"],
+      ["GC content", gc.toFixed(1) + "%"],
+      ["A", counts.A], ["T", counts.T], ["G", counts.G], ["C", counts.C], ["N", counts.N]
+    ].map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    $("revcomp").textContent = reverseComplement(seq);
+    $("rna").textContent = transcribe(seq);
+    $("protein").textContent = translate(seq) || "(too short to translate)";
+    $("motifOut").textContent = "";
+    $("results").classList.remove("hidden");
+  });
+
+  $("find").addEventListener("click", () => {
+    if (!currentSeq) return;
+    const motif = $("motif").value.trim();
+    if (!motif) { $("motifOut").textContent = "Type a motif first."; return; }
+    const hits = findMotif(currentSeq, motif);
+    $("motifOut").textContent = hits.length
+      ? '"' + motif.toUpperCase() + '" found ' + hits.length + " time(s) at position(s): " + hits.join(", ")
+      : '"' + motif.toUpperCase() + '" not found.';
+  });
+
+  $("sample").addEventListener("click", () => {
+    $("seq").value = "ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG";
+  });
+  $("clear").addEventListener("click", () => {
+    $("seq").value = "";
+    $("motif").value = "";
+    $("warnings").innerHTML = "";
+    $("results").classList.add("hidden");
+    currentSeq = "";
+  });
+}
+</script>
+</body>
+</html>
